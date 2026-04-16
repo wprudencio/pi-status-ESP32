@@ -114,6 +114,9 @@ X-Pi-Secret: <secret>   (if PI_STATUS_SECRET is set)
 | Events not firing | Make sure the extension file is in a directory pi scans at startup |
 | Secret mismatch | Ensure `PI_STATUS_SECRET` matches what the sketch validates (if implemented) |
 
+## License
+ 
+This project is licensed under the [MIT License](LICENSE).
 ---
 
 ## License
