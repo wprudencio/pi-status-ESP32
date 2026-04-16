@@ -1,4 +1,4 @@
-# PiStatus-ESP32
+# pi-status-ESP32
 
 https://github.com/user-attachments/assets/f38ef0bb-0c09-4cff-a733-215079dffa45
 
