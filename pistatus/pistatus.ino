@@ -56,6 +56,11 @@ unsigned long lastSwTick = 0;
 // Done time capture
 int doneMins = 0, doneSecs = 0;
 
+// WiFi reconnection
+const unsigned long wifiCheckInterval = 30000;  // Check every 30s
+unsigned long lastWifiCheck = 0;
+bool wasWifiConnected = false;
+
 // Progress animation
 float progressPos = 0.0;
 int progressDir = 1;
@@ -398,6 +403,56 @@ void connectWiFi() {
   }
 }
 
+void checkWiFiReconnect() {
+  if (millis() - lastWifiCheck < wifiCheckInterval) return;
+  lastWifiCheck = millis();
+
+  wl_status_t status = WiFi.status();
+
+  if (status == WL_CONNECTED) {
+    if (!wifiConnected) {
+      // Just reconnected — update state
+      wifiConnected = true;
+      wasWifiConnected = true;
+      Serial.println("WiFi reconnected!");
+      Serial.print("IP Address: ");
+      Serial.println(WiFi.localIP());
+
+      // Restart web server and resync time
+      server.on("/status", HTTP_POST, handlePost);
+      server.begin();
+      syncNTP();
+      lastNtpSync = millis();
+      refreshUI();
+    }
+    return;
+  }
+
+  // Connection lost
+  if (wifiConnected) {
+    Serial.println("WiFi connection lost!");
+    wifiConnected = false;
+    server.stop();
+    refreshUI();
+  }
+
+  // Attempt to reconnect
+  Serial.println("Attempting WiFi reconnect...");
+  WiFi.disconnect();
+  delay(100);
+  connectWiFi();
+
+  if (wifiConnected) {
+    wasWifiConnected = true;
+    server.on("/status", HTTP_POST, handlePost);
+    server.begin();
+    Serial.println("POST Server restarted on /status");
+    syncNTP();
+    lastNtpSync = millis();
+    refreshUI();
+  }
+}
+
 // ========== SETUP & LOOP ==========
 
 void setup() {
@@ -425,6 +480,7 @@ void setup() {
 }
 
 void loop() {
+  checkWiFiReconnect();
   updateClock();
   updateStopwatch();
 
