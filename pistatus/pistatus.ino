@@ -2,7 +2,8 @@
 #include <Adafruit_ST7735.h>
 #include <SPI.h>
 #include <WiFi.h>
-#include <WebServer.h>
+#include <ESPAsyncWebServer.h>
+#include <Adafruit_NeoPixel.h>
 #include <time.h>
 
 // WiFi Credentials - Change these!
@@ -20,6 +21,10 @@
 #define TFT_RST  9
 #define TFT_MOSI 7
 #define TFT_SCLK 6
+
+// LED Pin
+#define LED_PIN   10
+#define LED_COUNT 1
 
 // Screen dimensions (rotation 1 = landscape)
 #define SW 160
@@ -40,7 +45,11 @@
 // ========== STATE ==========
 String currentMode = "standby";
 uint16_t appColor = COLOR_IDLE;
-bool wifiConnected = false;
+volatile bool wifiConnected = false;
+
+// Deferred web request processing
+volatile bool pendingEvent = false;
+String pendingState = "";
 
 // Real clock (NTP synced)
 int clockH = 0, clockM = 0;
@@ -58,7 +67,7 @@ int doneMins = 0, doneSecs = 0;
 
 // WiFi reconnection
 const unsigned long wifiCheckInterval = 30000;  // Check every 30s
-unsigned long lastWifiCheck = 0;
+unsigned long lastWifiCheck = 0;  // 0 = check immediately on first loop
 bool wasWifiConnected = false;
 
 // Progress animation
@@ -70,8 +79,13 @@ const int animInterval = 40;  // ~25fps
 // Standby pulse counter
 float pulsePhase = 0.0;
 
+// LED
+Adafruit_NeoPixel led(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
+volatile bool pendingLedBlink = false;
+
 // Web Server
-WebServer server(80);
+AsyncWebServer server(80);
+bool serverStarted = false;
 
 Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
 
@@ -333,53 +347,115 @@ void updateStopwatch() {
 
 // ========== WEB SERVER ==========
 
-void handlePost() {
-  if (server.hasArg("event")) {
-    String newState = server.arg("event");
-    newState.toLowerCase();
-    Serial.printf("Received event: %s\n", newState.c_str());
+void handlePost(AsyncWebServerRequest *request) {
+  String newState = "";
 
-    // Map external agent terms to internal states
-    if (newState == "agent_start") newState = "inprogress";
-    else if (newState == "agent_end") newState = "completed";
-    else if (newState == "session_start") newState = "standby";
-
-    if (newState == "inprogress" || newState == "standby" || newState == "completed") {
-
-      if (newState == "completed" && currentMode == "inprogress") {
-        doneMins = swMins;
-        doneSecs = swSecs;
-      }
-
-      if (newState == "inprogress") {
-        swMins = 0;
-        swSecs = 0;
-        lastSwTick = millis();
-      }
-
-      currentMode = newState;
-
-      if (newState == "inprogress") appColor = COLOR_WORKING;
-      else if (newState == "standby") appColor = COLOR_IDLE;
-      else if (newState == "completed") appColor = COLOR_DONE;
-
-      progressPos = 0;
-      progressDir = 1;
-      pulsePhase = 0;
-
-      refreshUI();
-
-      server.send(200, "text/plain", "OK");
-    } else {
-      Serial.println("Unknown event received, ignoring.");
-      server.send(200, "text/plain", "OK");
+  // 1. Check POST body param (form-urlencoded)
+  if (request->hasParam("event", true)) {
+    newState = request->getParam("event", true)->value();
+  }
+  // 2. Check query string param (?event=...)
+  else if (request->hasParam("event", false)) {
+    newState = request->getParam("event", false)->value();
+  }
+  // 3. Fallback: raw body content
+  else if (request->contentLength() > 0) {
+    newState = request->arg(0);
+  }
+  // 4. URL path like /status/agent_start
+  else {
+    String path = request->url();
+    if (path.startsWith("/status/")) {
+      newState = path.substring(8);
     }
-  } else {
-    server.send(400, "text/plain", "Missing 'event' parameter");
+  }
+
+  if (newState.length() == 0) {
+    request->send(400, "text/plain", "Missing 'event' parameter");
+    return;
+  }
+
+  newState.toLowerCase();
+  Serial.printf("Event: %s\n", newState.c_str());
+
+  // Map external agent terms to internal states
+  if (newState == "agent_start") newState = "inprogress";
+  else if (newState == "agent_end") newState = "completed";
+  else if (newState == "session_start") newState = "standby";
+
+  if (newState == "inprogress" || newState == "standby" || newState == "completed") {
+    pendingState = newState;
+    pendingEvent = true;
+  }
+
+  request->send(200, "text/plain", "OK");
+}
+
+
+// ========== PROCESS PENDING EVENT ==========
+
+void processPendingEvent() {
+  if (!pendingEvent) return;
+  pendingEvent = false;
+
+  String newState = pendingState;
+  Serial.printf("Processing event: %s\n", newState.c_str());
+
+  if (newState == "completed" && currentMode == "inprogress") {
+    doneMins = swMins;
+    doneSecs = swSecs;
+  }
+
+  if (newState == "inprogress") {
+    swMins = 0;
+    swSecs = 0;
+    lastSwTick = millis();
+  }
+
+  currentMode = newState;
+
+  if (newState == "inprogress") appColor = COLOR_WORKING;
+  else if (newState == "standby") appColor = COLOR_IDLE;
+  else if (newState == "completed") appColor = COLOR_DONE;
+
+  progressPos = 0;
+  progressDir = 1;
+  pulsePhase = 0;
+
+  if (newState == "completed") {
+    pendingLedBlink = true;
+  }
+
+  refreshUI();
+}
+
+// ========== LED BLINK ==========
+
+void runPendingLedBlink() {
+  if (!pendingLedBlink) return;
+  pendingLedBlink = false;
+  for (int i = 0; i < 3; i++) {
+    led.setPixelColor(0, led.Color(0, 255, 0));
+    led.show();
+    delay(80);
+    led.setPixelColor(0, 0);
+    led.show();
+    delay(80);
   }
 }
 
 // ========== WIFI ==========
+
+
+void startServerIfNeeded() {
+  if (!serverStarted) {
+    server.on("/status", HTTP_POST, handlePost);
+  server.on("/status", HTTP_GET, handlePost);  // Also accept GET for curl/browser testing
+    server.begin();
+    serverStarted = true;
+    Serial.println("Async POST Server started on /status");
+  }
+}
 
 void connectWiFi() {
   Serial.println("Connecting to WiFi...");
@@ -387,7 +463,7 @@ void connectWiFi() {
 
   int attempts = 0;
   while (WiFi.status() != WL_CONNECTED && attempts < 40) {
-    delay(500);
+    delay(250);
     Serial.print(".");
     attempts++;
   }
@@ -395,60 +471,37 @@ void connectWiFi() {
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
     wifiConnected = true;
-    Serial.println("WiFi Connected!");
+    Serial.println("WiFi connected!");
     Serial.print("IP Address: ");
     Serial.println(WiFi.localIP());
+    refreshUI();
   } else {
-    Serial.println("WiFi Failed!");
+    Serial.println("WiFi failed, will retry in background.");
   }
 }
 
 void checkWiFiReconnect() {
-  if (millis() - lastWifiCheck < wifiCheckInterval) return;
-  lastWifiCheck = millis();
+  if (!wifiConnected) {
+    // Not connected — retry periodically
+    if (millis() - lastWifiCheck < wifiCheckInterval) return;
+    lastWifiCheck = millis();
 
-  wl_status_t status = WiFi.status();
+    Serial.println("Attempting WiFi reconnect...");
+    connectWiFi();
 
-  if (status == WL_CONNECTED) {
-    if (!wifiConnected) {
-      // Just reconnected — update state
-      wifiConnected = true;
-      wasWifiConnected = true;
-      Serial.println("WiFi reconnected!");
-      Serial.print("IP Address: ");
-      Serial.println(WiFi.localIP());
-
-      // Restart web server and resync time
-      server.on("/status", HTTP_POST, handlePost);
-      server.begin();
+    if (wifiConnected) {
       syncNTP();
       lastNtpSync = millis();
+      startServerIfNeeded();
       refreshUI();
     }
     return;
   }
 
-  // Connection lost
-  if (wifiConnected) {
+  // Currently connected — check if still up
+  if (WiFi.status() != WL_CONNECTED) {
     Serial.println("WiFi connection lost!");
     wifiConnected = false;
-    server.stop();
-    refreshUI();
-  }
-
-  // Attempt to reconnect
-  Serial.println("Attempting WiFi reconnect...");
-  WiFi.disconnect();
-  delay(100);
-  connectWiFi();
-
-  if (wifiConnected) {
-    wasWifiConnected = true;
-    server.on("/status", HTTP_POST, handlePost);
-    server.begin();
-    Serial.println("POST Server restarted on /status");
-    syncNTP();
-    lastNtpSync = millis();
     refreshUI();
   }
 }
@@ -458,28 +511,34 @@ void checkWiFiReconnect() {
 void setup() {
   Serial.begin(115200);
 
-  connectWiFi();
-
-  if (wifiConnected) {
-    syncNTP();
-    lastNtpSync = millis();
-  }
+  // WiFi config — set once before connecting
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);              // No WiFi sleep = faster connect & stable
+  WiFi.setAutoReconnect(true);        // ESP32 handles reconnect internally
+  WiFi.persistent(true);              // Save credentials to flash
 
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
   tft.initR(INITR_BLACKTAB);
   tft.setRotation(3);
   tft.fillScreen(BG);
 
+  led.begin();
+  led.show();
   refreshUI();
 
+  connectWiFi();
+
   if (wifiConnected) {
-    server.on("/status", HTTP_POST, handlePost);
-    server.begin();
-    Serial.println("POST Server ready on /status");
+    syncNTP();
+    lastNtpSync = millis();
+    startServerIfNeeded();
+    refreshUI();
   }
 }
 
 void loop() {
+  processPendingEvent();
+  runPendingLedBlink();
   checkWiFiReconnect();
   updateClock();
   updateStopwatch();
@@ -488,9 +547,5 @@ void loop() {
   if (currentMode != "completed" && millis() - lastAnimUpdate > animInterval) {
     lastAnimUpdate = millis();
     drawProgressBar();
-  }
-
-  if (wifiConnected) {
-    server.handleClient();
   }
 }
